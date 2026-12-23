@@ -642,6 +642,7 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    seconds: int | None = None
     # edit：按要求修改参考视频（不续拍）；extend：接着参考视频结尾往下拍；不填按描述自动判断
     video_mode: str | None = None
     size: str | None = None
@@ -1176,6 +1177,23 @@ def video_seconds(duration: int | None) -> int:
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
 
 
+def default_video_timeout(duration: int | None, configured_timeout: int | None = None) -> int:
+    """按请求秒数动态分配单段视频生成时限（未显式传 req.timeout 时生效）：
+    - <=12s 短段：至少 420s（7 分钟），卡单快速换号；
+    - 13~20s 中段：至少 600s（10 分钟）；
+    - 21~30s 长段：至少 840s（14 分钟），避免 30s + 多参考图在 7~10 分钟渲染冲线前被误杀。
+    若管理员在环境变量显式把 MUSE2API_VIDEO_TIMEOUT 设得更高，则取两者较大值。"""
+    sec = video_seconds(duration)
+    if sec <= 12:
+        tier = 420
+    elif sec <= 20:
+        tier = 600
+    else:
+        tier = 840
+    base = int(configured_timeout or 0)
+    return max(tier, base) if base > 420 else tier
+
+
 def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
     """有参考视频时说明它的用途。官方指南：编辑要写明 Edit @Video1, do not continue it，否则常被当成续拍。"""
     if "video" not in kinds:
@@ -1200,7 +1218,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
-    dur = video_seconds(r.duration)
+    dur = video_seconds(r.duration if r.duration is not None else r.seconds)
     ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
@@ -1531,13 +1549,14 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
+            region_hit = (not account_id) and _is_region_video_refusal(last_exc, kind)
             delivery_hit = isinstance(last_exc, MuseDeliveryError)
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
                 busy_used += 1
                 attempt_limit += 1
-            if quota_hit and not account_id and quota_used < QUOTA_RETRIES:
+            if (quota_hit or region_hit) and not account_id and quota_used < QUOTA_RETRIES:
                 quota_used += 1
                 attempt_limit += 1
             if delivery_hit and not account_id and delivery_used < DELIVERY_RETRIES:
@@ -1548,11 +1567,12 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if cancelled():
                 raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
             # Preserve the original failure, including a refusal at the deadline boundary.
-            if isinstance(last_exc, (MuseModelRefusalError, MuseAttachmentRejectedError)) or time.monotonic() >= deadline:
+            # Region-specific video unavailability is per-account/per-exit, so fail over when unpinned.
+            if (isinstance(last_exc, (MuseModelRefusalError, MuseAttachmentRejectedError)) and not region_hit) or time.monotonic() >= deadline:
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
-            if (quota_hit or delivery_hit) and deadline - time.monotonic() < 60:
+            if (quota_hit or region_hit or delivery_hit) and deadline - time.monotonic() < 60:
                 break
             if busy:
                 if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
@@ -1582,6 +1602,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     break
                 if quota_hit:
                     log.info("【额度换号】原账号 %s 已冷却，自动切换新账号 %s 继续生成", old_id, cur_acc["id"])
+                elif region_hit:
+                    log.info("【地区换号】原账号 %s 所在出口不支持视频生成（已冷却），自动切换新账号 %s（优先避开同代理出口）继续生成",
+                             old_id, cur_acc["id"])
                 elif delivery_hit:
                     log.info("【送达换号】原账号 %s 未确认送达，已切换新账号 %s（优先避开同代理出口）继续生成",
                              old_id, cur_acc["id"])
@@ -1632,6 +1655,14 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         _clear_account_proxy()
 
 
+def _is_region_video_refusal(exc: BaseException | None, kind: str = "video") -> bool:
+    return (
+        kind == "video"
+        and isinstance(exc, MuseModelRefusalError)
+        and store.is_region_video_reason(str(exc))
+    )
+
+
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
     """Book one failed attempt against its account and return the error to keep."""
     if isinstance(exc, MuseAuthError):
@@ -1652,6 +1683,16 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
                         cur_acc["id"], kind_label, wake_str)
         else:
             store.mark(cur_acc["id"], True, f"额度受限: {str(exc)[:180]}")
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    if _is_region_video_refusal(exc, kind):
+        until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="region")
+        wake_str = store.format_cooldown_wake(until)
+        log.warning("【地区冷却】账号 %s 视频通道返回地区限制，已暂停视频调度至 %s",
+                    cur_acc["id"], wake_str)
         try:
             engine.reset_thread()
         except Exception:
@@ -1960,7 +2001,8 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         ref_images, kinds = videos_first(ref_images, kinds)
 
     prompt = build_video_prompt(req, kinds)
-    timeout = req.timeout or CFG.video_timeout
+    req_dur = req.duration if req.duration is not None else req.seconds
+    timeout = req.timeout or default_video_timeout(req_dur, CFG.video_timeout)
     task = store.create_task("video", req.prompt)
     store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
 
@@ -2709,6 +2751,9 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 changes.update(proxy=proxy, synced_at=0, last_keepalive=0,
                                checked_at=0, proxy_status={}, ok=None,
                                note="代理已修改，请重新测试")
+                if store.is_region_video_reason(str(existing.get("video_cooldown_reason") or "")):
+                    changes.update(video_cooldown_until=0, video_cooldown_reason="",
+                                   video_cooldown_cleared_at=int(time.time()))
                 receipt = _PROXY_TEST_RECEIPTS.get(aid)
                 if (proxy and receipt and 0 <= time.monotonic() - receipt["at"] <= _PROXY_TEST_RECEIPT_TTL
                         and receipt["identity"] == _proxy_test_identity(proxy, existing.get("cookies"))):
