@@ -10,7 +10,7 @@ name: sync-upstream
 on:
   schedule:
     # 每天 11:17（北京时间）检查一次上游
-    - cron: '17 3 * * *'
+    - cron: '17 3,15 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
